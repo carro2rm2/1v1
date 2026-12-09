@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#101511">
+  <meta name="description" content="Find a nearby 1v1 basketball opponent. Set your availability and get matched for a game.">
+  <title>1v1 Hoops — Find Your Next Matchup</title>
+  <style>
+    :root {
+      --bg: #101511;
+      --panel: #19221c;
+      --panel2: #202c24;
+      --line: #304034;
+      --green: #b6f36b;
+      --white: #f4f7f1;
+      --muted: #a7b4a8;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(ellipse at 80% 5%, rgba(182,243,107,.10), transparent 34%),
+        var(--bg);
+      color: var(--white);
+      font-family: Inter, Arial, Helvetica, sans-serif;
+    }
+    a { color: inherit; }
+    .wrap { width: min(1120px, calc(100% - 40px)); margin: 0 auto; }
+    header {
+      min-height: 78px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      border-bottom: 1px solid rgba(167,180,168,.15);
+    }
+    .brand { font-size: 22px; font-weight: 950; letter-spacing: -.8px; text-decoration: none; }
+    .brand span { color: var(--green); }
+    nav { display: flex; align-items: center; gap: 25px; }
+    nav a { color: var(--muted); text-decoration: none; font-size: 14px; font-weight: 700; }
+    nav a:hover { color: var(--green); }
+    .nav-cta {
+      color: #172014;
+      background: var(--green);
+      padding: 11px 16px;
+      border-radius: 9px;
+    }
+    .hero {
+      display: grid;
+      grid-template-columns: 1.15fr .85fr;
+      align-items: center;
+      gap: 54px;
+      padding: 86px 0 76px;
+    }
+    .eyebrow {
+      color: var(--green);
+      text-transform: uppercase;
+      letter-spacing: 2.3px;
+      font-size: 12px;
+      font-weight: 900;
+    }
+    h1 {
+      font-size: clamp(46px, 7vw, 76px);
+      line-height: .99;
+      letter-spacing: -3.5px;
+      margin: 18px 0;
+      max-width: 680px;
+    }
+    h1 span { color: var(--green); }
+    .hero-copy { color: var(--muted); font-size: 18px; line-height: 1.65; max-width: 560px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 13px; margin-top: 30px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 49px;
+      padding: 0 20px;
+      border-radius: 10px;
+      text-decoration: none;
+      font-weight: 850;
+      transition: transform .15s ease, filter .15s ease;
+    }
+    .btn:hover { transform: translateY(-2px); filter: brightness(1.07); }
+    .btn-primary { color: #172014; background: var(--green); }
+    .btn-secondary { color: var(--white); border: 1px solid var(--line); background: rgba(25,34,28,.65); }
+    .visual {
+      min-height: 370px;
+      position: relative;
+      border: 1px solid var(--line);
+      border-radius: 25px;
+      overflow: hidden;
+      background:
+        linear-gradient(145deg, rgba(182,243,107,.10), transparent 48%),
+        #172019;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 28px;
+    }
+    .court {
+      width: 100%;
+      max-width: 390px;
+      aspect-ratio: 1.18;
+      border: 2px solid rgba(182,243,107,.72);
+      border-radius: 10px;
+      position: relative;
+      transform: perspective(700px) rotateX(8deg) rotateZ(-5deg);
+      box-shadow: 0 20px 70px rgba(0,0,0,.28);
+      background:
+        linear-gradient(90deg, transparent 49.6%, rgba(182,243,107,.65) 49.6%, rgba(182,243,107,.65) 50.4%, transparent 50.4%),
+        radial-gradient(circle at center, transparent 0 19%, rgba(182,243,107,.65) 19.2% 19.8%, transparent 20%),
+        linear-gradient(90deg, transparent 24%, rgba(182,243,107,.55) 24.3%, rgba(182,243,107,.55) 24.8%, transparent 25% 75%, rgba(182,243,107,.55) 75.2%, rgba(182,243,107,.55) 75.7%, transparent 76%),
+        #26372a;
+    }
+    .court:before, .court:after {
+      content: "";
+      position: absolute;
+      top: 28%;
+      height: 44%;
+      width: 18%;
+      border: 2px solid rgba(182,243,107,.65);
+    }
+    .court:before { left: -2px; border-left: 0; border-radius: 0 50% 50% 0; }
+    .court:after { right: -2px; border-right: 0; border-radius: 50% 0 0 50%; }
+    .ball {
+      position: absolute;
+      width: 78px;
+      height: 78px;
+      border-radius: 50%;
+      background: #d98232;
+      border: 3px solid #f2b36d;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%,-50%);
+      box-shadow: 0 12px 30px rgba(0,0,0,.35);
+    }
+    .ball:before, .ball:after {
+      content: "";
+      position: absolute;
+      background: none;
+      border: 2px solid #713d1e;
+    }
+    .ball:before { width: 100%; height: 42%; top: 27%; left: -3px; border-left: 0; border-right: 0; }
+    .ball:after { height: 100%; width: 42%; left: 27%; top: -3px; border-top: 0; border-bottom: 0; }
+    .visual-tag {
+      position: absolute;
+      bottom: 22px;
+      left: 22px;
+      right: 22px;
+      display: flex;
+      justify-content: space-between;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: 1px;
+      text-transform: uppercase;
+    }
+    .section { padding: 28px 0 76px; }
+    .section-heading { max-width: 650px; margin-bottom: 26px; }
+    h2 { font-size: clamp(27px, 4vw, 38px); letter-spacing: -1.2px; margin: 10px 0; }
+    .section-heading p { color: var(--muted); line-height: 1.6; }
+    .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+    .step {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 24px;
+    }
+    .step-num { color: var(--green); font-size: 12px; font-weight: 900; letter-spacing: 1.8px; }
+    .step h3 { margin: 15px 0 9px; font-size: 19px; }
+    .step p { color: var(--muted); line-height: 1.6; margin: 0; font-size: 14px; }
+    .bottom-cta {
+      border: 1px solid var(--line);
+      border-radius: 20px;
+      padding: 34px;
+      background: linear-gradient(120deg, #1d2a20, #172019);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+      margin-bottom: 70px;
+    }
+    .bottom-cta p { color: var(--muted); margin-bottom: 0; }
+    footer {
+      border-top: 1px solid rgba(167,180,168,.15);
+      padding: 24px 0 34px;
+      color: var(--muted);
+      font-size: 12px;
+      display: flex;
+      justify-content: space-between;
+      gap: 20px;
+    }
+    @media (max-width: 760px) {
+      .hero { grid-template-columns: 1fr; padding: 60px 0 48px; gap: 35px; }
+      .visual { min-height: 290px; }
+      .steps { grid-template-columns: 1fr; }
+      .bottom-cta { align-items: flex-start; flex-direction: column; }
+      nav { gap: 14px; }
+    }
+    @media (max-width: 480px) {
+      .wrap { width: min(100% - 28px, 1120px); }
+      header { min-height: 68px; }
+      nav a:not(.nav-cta) { display: none; }
+      h1 { letter-spacing: -2px; }
+      .hero-copy { font-size: 16px; }
+      .visual { min-height: 250px; padding: 22px; }
+      footer { flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+  <header class="wrap">
+    <a class="brand" href="#">1v1 <span>HOOPS</span></a>
+    <nav>
+      <a href="#how-it-works">How it works</a>
+      <a id="loginLink" href="#">Log in</a>
+      <a id="signupNav" class="nav-cta" href="#">Sign up</a>
+    </nav>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <div>
+        <div class="eyebrow">Your next game starts here</div>
+        <h1>Find your next <span>1v1.</span></h1>
+        <p class="hero-copy">
+          Stop waiting around for someone to play. Set the times you're available,
+          get paired with another player, and meet at a nearby basketball court.
+        </p>
+        <div class="actions">
+          <a id="signupHero" class="btn btn-primary" href="#">Find a matchup</a>
+          <a id="loginHero" class="btn btn-secondary" href="#">I already have an account</a>
+        </div>
+      </div>
+
+      <div class="visual" aria-label="Stylized basketball court illustration">
+        <div class="court"><div class="ball"></div></div>
+        <div class="visual-tag"><span>1 player vs. 1 player</span><span>Next game: yours</span></div>
+      </div>
+    </section>
+
+    <section class="section" id="how-it-works">
+      <div class="section-heading">
+        <div class="eyebrow">Simple by design</div>
+        <h2>From available to game time.</h2>
+        <p>Tell us when and where you can play. 1v1 Hoops looks for a compatible player and a court that works for both of you.</p>
+      </div>
+      <div class="steps">
+        <article class="step">
+          <div class="step-num">01 / YOUR SCHEDULE</div>
+          <h3>Set your availability</h3>
+          <p>Choose the days and time windows when you're usually free to play.</p>
+        </article>
+        <article class="step">
+          <div class="step-num">02 / YOUR MATCHUP</div>
+          <h3>Get paired up</h3>
+          <p>We look for another player whose weekly schedule overlaps with yours.</p>
+        </article>
+        <article class="step">
+          <div class="step-num">03 / YOUR COURT</div>
+          <h3>Meet and compete</h3>
+          <p>We search for a basketball location that falls within both players' travel limits.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="bottom-cta">
+      <div>
+        <div class="eyebrow">Make it happen</div>
+        <h2>There's a game waiting.</h2>
+        <p>Create your account and add your availability to get started.</p>
+      </div>
+      <a id="signupBottom" class="btn btn-primary" href="#">Create your account</a>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <span>© <span id="year"></span> 1v1 Hoops</span>
+    <span>Find a player. Pick a court. Play.</span>
+  </footer>
+
+  <script>
+    /*
+      IMPORTANT:
+      Replace YOURUSERNAME with your actual PythonAnywhere username.
+      Example: https://johndoe.pythonanywhere.com
+    */
+    const BACKEND_URL = "https://YOURUSERNAME.pythonanywhere.com";
+
+    document.getElementById("loginLink").href = BACKEND_URL + "/login";
+    document.getElementById("loginHero").href = BACKEND_URL + "/login";
+    document.getElementById("signupNav").href = BACKEND_URL + "/register";
+    document.getElementById("signupHero").href = BACKEND_URL + "/register";
+    document.getElementById("signupBottom").href = BACKEND_URL + "/register";
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
