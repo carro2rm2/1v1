@@ -223,7 +223,7 @@ def get_courts(lat1, lon1, lat2, lon2, radius1, radius2):
                 server,
                 data={"data": query},
                 headers={"User-Agent": "1v1Hoops/1.1 (outdoor court search)"},
-                timeout=30
+                timeout=6
             )
             response.raise_for_status()
             payload = response.json()
@@ -330,6 +330,7 @@ def next_game_date(weekday):
 
 
 def find_matches_for_user(user_id):
+    """Create matchups from overlapping schedules, even if court search fails."""
     with db() as conn:
         mine_location = conn.execute("""
             SELECT * FROM player_locations WHERE user_id=?
@@ -350,9 +351,7 @@ def find_matches_for_user(user_id):
             WHERE u.id != ?
         """, (user_id,)).fetchall()
 
-        my_schedule = {
-            row["weekday"]: row for row in mine_schedule
-        }
+        my_schedule = {row["weekday"]: row for row in mine_schedule}
 
     created = 0
 
@@ -362,98 +361,109 @@ def find_matches_for_user(user_id):
                 SELECT * FROM weekly_availability WHERE user_id=?
             """, (other["id"],)).fetchall()
 
-        other_schedule = {
-            row["weekday"]: row for row in other_schedule
-        }
+        other_schedule = {row["weekday"]: row for row in other_schedule}
 
         for weekday, mine in my_schedule.items():
             theirs = other_schedule.get(weekday)
-
             if not theirs:
                 continue
 
-            overlap_start = max(
-                mine["start_time"], theirs["start_time"]
-            )
-            overlap_end = min(
-                mine["end_time"], theirs["end_time"]
-            )
-
+            overlap_start = max(mine["start_time"], theirs["start_time"])
+            overlap_end = min(mine["end_time"], theirs["end_time"])
             if overlap_start >= overlap_end:
                 continue
 
             game_date = next_game_date(weekday)
+            player_one, player_two = sorted((user_id, other["id"]))
+            game_time = overlap_start
 
+            # Do not schedule either player for two games on the same date.
             with db() as conn:
                 already = conn.execute("""
                     SELECT 1 FROM matches
                     WHERE game_date=?
-                    AND (
-                        player_one IN (?,?) OR
-                        player_two IN (?,?)
-                    )
+                      AND (player_one IN (?,?) OR player_two IN (?,?))
                     LIMIT 1
                 """, (
                     game_date.isoformat(),
-                    user_id, other["id"],
-                    user_id, other["id"]
+                    user_id, other["id"], user_id, other["id"]
                 )).fetchone()
 
             if already:
                 continue
 
-            courts = get_courts(
-                float(mine_location["latitude"]),
-                float(mine_location["longitude"]),
-                float(other["latitude"]),
-                float(other["longitude"]),
-                float(mine_location["radius_miles"]),
-                float(other["radius_miles"])
-            )
-
-            if not courts:
-                continue
-
-            court = courts[0]
-            player_one, player_two = sorted((user_id, other["id"]))
-            game_time = overlap_start
+            # Create the matchup first. Court lookup is optional and cannot
+            # prevent players with compatible schedules from being matched.
+            court_name = "Court to be arranged with your opponent"
+            court_lat = None
+            court_lon = None
 
             with db() as conn:
                 try:
-                    conn.execute("""
+                    cursor = conn.execute("""
                         INSERT INTO matches (
                             player_one, player_two, game_date,
                             game_time, location, created_at,
                             status, court_latitude, court_longitude
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, 'scheduled', ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, 'scheduled', NULL, NULL)
                     """, (
                         player_one,
                         player_two,
                         game_date.isoformat(),
                         game_time,
-                        court["name"],
-                        datetime.now().isoformat(timespec="seconds"),
-                        court["lat"],
-                        court["lon"]
+                        court_name,
+                        datetime.now().isoformat(timespec="seconds")
                     ))
+                    match_id = cursor.lastrowid
                     created += 1
-
                 except sqlite3.IntegrityError:
                     continue
+
+            # Try to attach a nearby public outdoor basketball court.
+            # If the external map service is blocked or unavailable, keep
+            # the matchup and leave the court as to-be-arranged.
+            try:
+                courts = get_courts(
+                    float(mine_location["latitude"]),
+                    float(mine_location["longitude"]),
+                    float(other["latitude"]),
+                    float(other["longitude"]),
+                    float(mine_location["radius_miles"]),
+                    float(other["radius_miles"])
+                )
+                if courts:
+                    court = courts[0]
+                    court_name = court["name"]
+                    court_lat = court["lat"]
+                    court_lon = court["lon"]
+                    with db() as conn:
+                        conn.execute("""
+                            UPDATE matches
+                            SET location=?, court_latitude=?, court_longitude=?
+                            WHERE id=?
+                        """, (court_name, court_lat, court_lon, match_id))
+            except Exception as error:
+                print("Optional court lookup error; matchup kept:", error)
+
+            game_day = game_date.strftime('%A, %B %d')
+            if court_lat is not None:
+                court_message = f"Court: {court_name}."
+            else:
+                court_message = (
+                    "Court: not selected yet. Coordinate with your opponent "
+                    "before the game."
+                )
 
             notify(
                 user_id,
                 f"New matchup scheduled against {other['username']} "
-                f"on {game_date.strftime('%A, %B %d')} at "
-                f"{game_time}. Court: {court['name']}."
+                f"on {game_day} at {game_time}. {court_message}"
             )
-
             notify(
                 other["id"],
                 f"New matchup scheduled against you on "
-                f"{game_date.strftime('%A, %B %d')} at "
-                f"{game_time}. Court: {court['name']}."
+                f"{game_day} at {game_time}. {court_message}"
             )
 
     return created
@@ -595,7 +605,7 @@ HOME = """
  <div class="eyebrow">Find your next opponent</div>
  <h1>Make your next<br>game happen.</h1>
  <p>Set your weekly availability. We'll find another player,
- schedule a future matchup, and choose a nearby basketball court.</p>
+ schedule a future matchup, and help you arrange a nearby basketball court.</p>
  <a class="button" href="{{ url_for('register') }}">Get on the court</a>
 </section>
 <div class="grid">
@@ -609,7 +619,7 @@ HOME = """
  </section>
  <section class="card">
   <h2>03 · Meet at a court</h2>
-  <p>We find a basketball court within both players' travel radii.</p>
+  <p>We suggest a nearby court when map data is available; otherwise, players can agree on one.</p>
  </section>
 </div>
 """
@@ -666,6 +676,9 @@ DASHBOARD = """
     </div>
     <h2 style="margin:8px 0">You vs. {{ m.opponent }}</h2>
     <p><strong>Court:</strong> {{ m.location }}</p>
+    {% if m.court_latitude is none or m.court_longitude is none %}
+     <p class="small">No court has been selected automatically. Please coordinate with your opponent before heading out.</p>
+    {% endif %}
     {% if m.court_latitude is not none and m.court_longitude is not none %}
      <a target="_blank"
         href="https://www.openstreetmap.org/?mlat={{ m.court_latitude }}&mlon={{ m.court_longitude }}#map=17/{{ m.court_latitude }}/{{ m.court_longitude }}"
@@ -1064,4 +1077,5 @@ if __name__ == "__main__":
         debug=False,
         use_reloader=False
     )
+
 
