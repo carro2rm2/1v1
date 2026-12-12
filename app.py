@@ -1,3 +1,4 @@
+
 import sqlite3
 import secrets
 from pathlib import Path
@@ -27,9 +28,11 @@ else:
     SECRET_KEY = secrets.token_hex(32)
     SECRET_FILE.write_text(SECRET_KEY)
 
-# Your deployed Cloudflare Worker. Keep this URL exactly as shown.
 COURT_FINDER_URL = "https://spring-rice-844c.rmcarroll604.workers.dev/"
 COURT_FINDER_TIMEOUT_SECONDS = 50
+
+# Every scheduled game reserves one hour.
+GAME_DURATION_MINUTES = 60
 
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
@@ -40,9 +43,10 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 
 def db():
-    conn = sqlite3.connect(DB_PATH, timeout=20)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
@@ -107,15 +111,22 @@ def init_db():
             row["name"]
             for row in conn.execute("PRAGMA table_info(matches)").fetchall()
         }
-        if "status" not in columns:
-            conn.execute("ALTER TABLE matches ADD COLUMN status TEXT DEFAULT 'scheduled'")
-        if "court_latitude" not in columns:
-            conn.execute("ALTER TABLE matches ADD COLUMN court_latitude REAL")
-        if "court_longitude" not in columns:
-            conn.execute("ALTER TABLE matches ADD COLUMN court_longitude REAL")
 
-        # Older app versions created placeholder matchups without a court.
-        # Mark them as pending so they are not shown as confirmed games.
+        if "status" not in columns:
+            conn.execute(
+                "ALTER TABLE matches ADD COLUMN status TEXT DEFAULT 'scheduled'"
+            )
+
+        if "court_latitude" not in columns:
+            conn.execute(
+                "ALTER TABLE matches ADD COLUMN court_latitude REAL"
+            )
+
+        if "court_longitude" not in columns:
+            conn.execute(
+                "ALTER TABLE matches ADD COLUMN court_longitude REAL"
+            )
+
         conn.execute("""
             UPDATE matches
             SET status='pending_court'
@@ -134,9 +145,11 @@ def current_user():
     user_id = session.get("user_id")
     if not user_id:
         return None
+
     with db() as conn:
         return conn.execute(
-            "SELECT id, username FROM users WHERE id=?", (user_id,)
+            "SELECT id, username FROM users WHERE id=?",
+            (user_id,)
         ).fetchone()
 
 
@@ -145,23 +158,48 @@ def notify(user_id, message):
         conn.execute("""
             INSERT INTO notifications(user_id, message, created_at)
             VALUES (?, ?, ?)
-        """, (user_id, message, datetime.now().isoformat(timespec="seconds")))
+        """, (
+            user_id,
+            message,
+            datetime.now().isoformat(timespec="seconds")
+        ))
 
 
 def distance_miles(lat1, lon1, lat2, lon2):
     """Independent distance check so we don't blindly trust API results."""
     import math
+
     radius = 3958.8
-    lat1, lat2 = math.radians(float(lat1)), math.radians(float(lat2))
+    lat1 = math.radians(float(lat1))
+    lat2 = math.radians(float(lat2))
     dlat = lat2 - lat1
     dlon = math.radians(float(lon2) - float(lon1))
-    a = (math.sin(dlat / 2) ** 2
-         + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2)
+
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    )
+
     return radius * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-def get_courts(lat1, lon1, lat2, lon2, radius1, radius2):
-    """Ask Cloudflare for real Fairfax County public basketball courts."""
+def is_school_daytime(game_date, game_time):
+    """True for Monday-Friday games from 7:00 AM up to 3:00 PM."""
+    scheduled_date = date.fromisoformat(str(game_date))
+    scheduled_time = time.fromisoformat(str(game_time))
+
+    return (
+        scheduled_date.weekday() < 5
+        and time(7, 0) <= scheduled_time < time(15, 0)
+    )
+
+
+def get_courts(
+    lat1, lon1, lat2, lon2,
+    radius1, radius2, game_date, game_time
+):
+    """Find eligible courts within both players' travel radii."""
+
     payload = {
         "player1": {
             "lat": float(lat1),
@@ -178,7 +216,10 @@ def get_courts(lat1, lon1, lat2, lon2, radius1, radius2):
     response = requests.post(
         COURT_FINDER_URL,
         json=payload,
-        headers={"Accept": "application/json", "User-Agent": "1v1Hoops/2.0"},
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "1v1Hoops/2.0"
+        },
         timeout=COURT_FINDER_TIMEOUT_SECONDS
     )
 
@@ -186,27 +227,45 @@ def get_courts(lat1, lon1, lat2, lon2, radius1, radius2):
         result = response.json()
     except ValueError:
         raise RuntimeError(
-            f"Court finder returned an unreadable response (HTTP {response.status_code})."
+            f"Court finder returned an unreadable response "
+            f"(HTTP {response.status_code})."
         )
 
     if response.status_code != 200 or not result.get("success"):
-        detail = result.get("error") or result.get("message") or f"HTTP {response.status_code}"
+        detail = (
+            result.get("error")
+            or result.get("message")
+            or f"HTTP {response.status_code}"
+        )
         raise RuntimeError(f"Cloudflare court search failed: {detail}")
 
     eligible = []
+
     for item in result.get("courts", []):
         try:
             lat = float(item["latitude"])
             lon = float(item["longitude"])
+
             d1 = distance_miles(lat1, lon1, lat, lon)
             d2 = distance_miles(lat2, lon2, lat, lon)
+
         except (KeyError, TypeError, ValueError):
             continue
 
         if d1 > float(radius1) or d2 > float(radius2):
             continue
 
-        name = str(item.get("name") or "Public basketball court").strip()
+        is_school_property = bool(
+            item.get("is_school_property", False)
+        )
+
+        if is_school_daytime(game_date, game_time) and is_school_property:
+            continue
+
+        name = str(
+            item.get("name") or "Public basketball court"
+        ).strip()
+
         if not name:
             name = "Public basketball court"
 
@@ -217,20 +276,29 @@ def get_courts(lat1, lon1, lat2, lon2, radius1, radius2):
             "distance1": d1,
             "distance2": d2,
             "combined": d1 + d2,
+            "is_school_property": is_school_property,
             "map_url": item.get("map_url") or
-                       f"https://www.google.com/maps/search/?api=1&query={lat},{lon}"
+                f"https://www.google.com/maps/search/?api=1&query={lat},{lon}"
         })
 
-    eligible.sort(key=lambda c: (c["combined"], max(c["distance1"], c["distance2"])))
+    eligible.sort(
+        key=lambda c: (
+            c["combined"],
+            max(c["distance1"], c["distance2"])
+        )
+    )
+
     print(
-        f"Cloudflare court finder returned {result.get('count', len(result.get('courts', [])))} "
+        f"Cloudflare court finder returned "
+        f"{result.get('count', len(result.get('courts', [])))} "
         f"court(s); {len(eligible)} are within both players' travel radii."
     )
+
     return eligible
 
 
 # =========================================================
-# 2. MATCHMAKING
+# 2. MATCHMAKING AND OVERLAP PROTECTION
 # =========================================================
 
 DAYS = [
@@ -247,55 +315,187 @@ def next_game_date(weekday):
 
 def get_player_location(conn, user_id):
     return conn.execute(
-        "SELECT * FROM player_locations WHERE user_id=?", (user_id,)
+        "SELECT * FROM player_locations WHERE user_id=?",
+        (user_id,)
     ).fetchone()
 
 
-def assign_court_to_existing_match(match_row, location_one, location_two):
-    """Try to repair a legacy placeholder matchup without creating a duplicate."""
+def has_player_time_conflict(
+    conn,
+    player_ids,
+    game_date,
+    game_time,
+    exclude_match_id=None
+):
+    """
+    Check whether any player already has a scheduled game that overlaps
+    the proposed one-hour time slot.
+
+    Games that end exactly when another begins are allowed.
+    """
+
+    proposed_start = datetime.fromisoformat(
+        f"{game_date}T{game_time}"
+    )
+
+    proposed_end = proposed_start + timedelta(
+        minutes=GAME_DURATION_MINUTES
+    )
+
+    player_ids = tuple(set(int(pid) for pid in player_ids))
+
+    if not player_ids:
+        return False
+
+    placeholders = ",".join("?" for _ in player_ids)
+
+    sql = f"""
+        SELECT id, player_one, player_two, game_date, game_time
+        FROM matches
+        WHERE status='scheduled'
+          AND game_date=?
+          AND (
+              player_one IN ({placeholders})
+              OR player_two IN ({placeholders})
+          )
+          AND datetime(game_date || ' ' || game_time) < datetime(?)
+          AND datetime(
+              game_date || ' ' || game_time,
+              '+{GAME_DURATION_MINUTES} minutes'
+          ) > datetime(?)
+    """
+
+    params = [
+        game_date,
+        *player_ids,
+        *player_ids,
+        proposed_end.isoformat(sep=" "),
+        proposed_start.isoformat(sep=" ")
+    ]
+
+    if exclude_match_id is not None:
+        sql += " AND id != ?"
+        params.append(exclude_match_id)
+
+    sql += " LIMIT 1"
+
+    conflict = conn.execute(sql, params).fetchone()
+    return conflict is not None
+
+
+def assign_court_to_existing_match(
+    match_row,
+    location_one,
+    location_two
+):
+    """Repair an older placeholder matchup without creating a conflict."""
+
     try:
         courts = get_courts(
-            location_one["latitude"], location_one["longitude"],
-            location_two["latitude"], location_two["longitude"],
-            location_one["radius_miles"], location_two["radius_miles"]
+            location_one["latitude"],
+            location_one["longitude"],
+            location_two["latitude"],
+            location_two["longitude"],
+            location_one["radius_miles"],
+            location_two["radius_miles"],
+            match_row["game_date"],
+            match_row["game_time"]
         )
+
     except Exception as error:
-        print(f"Could not repair old courtless match {match_row['id']}: {error}")
+        print(
+            f"Could not repair old courtless match "
+            f"{match_row['id']}: {error}"
+        )
         return False
 
     if not courts:
         return False
 
     court = courts[0]
-    with db() as conn:
-        conn.execute("""
-            UPDATE matches
-            SET location=?, court_latitude=?, court_longitude=?, status='scheduled'
-            WHERE id=?
-        """, (court["name"], court["lat"], court["lon"], match_row["id"]))
 
-    game_day = date.fromisoformat(match_row["game_date"]).strftime("%A, %B %d")
-    with db() as conn:
-        names = conn.execute("""
-            SELECT u1.username AS one_name, u2.username AS two_name
-            FROM matches m
-            JOIN users u1 ON u1.id=m.player_one
-            JOIN users u2 ON u2.id=m.player_two
-            WHERE m.id=?
-        """, (match_row["id"],)).fetchone()
+    try:
+        with db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
 
-    for uid in (match_row["player_one"], match_row["player_two"]):
-        notify(uid, f"Your matchup on {game_day} at {match_row['game_time']} now has a court assigned: {court['name']}.")
+            conflict = has_player_time_conflict(
+                conn,
+                [
+                    match_row["player_one"],
+                    match_row["player_two"]
+                ],
+                match_row["game_date"],
+                match_row["game_time"],
+                exclude_match_id=match_row["id"]
+            )
+
+            if conflict:
+                print(
+                    f"Could not repair match {match_row['id']}: "
+                    f"one of the players already has an overlapping game."
+                )
+                return False
+
+            conn.execute("""
+                UPDATE matches
+                SET location=?,
+                    court_latitude=?,
+                    court_longitude=?,
+                    status='scheduled'
+                WHERE id=?
+            """, (
+                court["name"],
+                court["lat"],
+                court["lon"],
+                match_row["id"]
+            ))
+
+    except sqlite3.Error as error:
+        print(f"Database error repairing match: {error}")
+        return False
+
+    game_day = date.fromisoformat(
+        match_row["game_date"]
+    ).strftime("%A, %B %d")
+
+    for uid in (
+        match_row["player_one"],
+        match_row["player_two"]
+    ):
+        notify(
+            uid,
+            f"Your matchup on {game_day} at "
+            f"{match_row['game_time']} now has a court assigned: "
+            f"{court['name']}."
+        )
+
     return True
 
 
+def get_player_location_for_pair(user_id):
+    with db() as conn:
+        return get_player_location(conn, user_id)
+
+
 def find_matches_for_user(user_id):
-    """Schedule only when Cloudflare supplies a court inside both radii."""
+    """
+    Schedule a game only when:
+    1. Both players have overlapping weekly availability.
+    2. An eligible court is found within both travel radii.
+    3. Neither player has another game overlapping the proposed hour.
+
+    The final conflict check and insertion happen inside BEGIN IMMEDIATE,
+    preventing simultaneous matchmaking requests from double-booking players.
+    """
+
     with db() as conn:
         mine_location = get_player_location(conn, user_id)
+
         mine_schedule_rows = conn.execute(
-            "SELECT * FROM weekly_availability WHERE user_id=?", (user_id,)
+            "SELECT * FROM weekly_availability WHERE user_id=?",
+            (user_id,)
         ).fetchall()
+
         if not mine_location or not mine_schedule_rows:
             return 0
 
@@ -306,127 +506,232 @@ def find_matches_for_user(user_id):
             WHERE u.id != ?
         """, (user_id,)).fetchall()
 
-    my_schedule = {row["weekday"]: row for row in mine_schedule_rows}
+    my_schedule = {
+        row["weekday"]: row
+        for row in mine_schedule_rows
+    }
+
     created = 0
 
     for other in other_users:
+
         with db() as conn:
             other_location = get_player_location(conn, other["id"])
+
             other_rows = conn.execute(
-                "SELECT * FROM weekly_availability WHERE user_id=?", (other["id"],)
+                "SELECT * FROM weekly_availability WHERE user_id=?",
+                (other["id"],)
             ).fetchall()
+
         if not other_location or not other_rows:
             continue
 
-        other_schedule = {row["weekday"]: row for row in other_rows}
+        other_schedule = {
+            row["weekday"]: row
+            for row in other_rows
+        }
 
         for weekday, mine in my_schedule.items():
+
             theirs = other_schedule.get(weekday)
+
             if not theirs:
                 continue
 
-            overlap_start = max(mine["start_time"], theirs["start_time"])
-            overlap_end = min(mine["end_time"], theirs["end_time"])
+            overlap_start = max(
+                mine["start_time"],
+                theirs["start_time"]
+            )
+
+            overlap_end = min(
+                mine["end_time"],
+                theirs["end_time"]
+            )
+
             if overlap_start >= overlap_end:
                 continue
 
+            # A one-hour game must fit entirely inside both players'
+            # overlapping availability windows.
+            available_start = datetime.combine(
+                date.today(),
+                time.fromisoformat(overlap_start)
+            )
+
+            available_end = datetime.combine(
+                date.today(),
+                time.fromisoformat(overlap_end)
+            )
+
+            if (
+                available_start + timedelta(
+                    minutes=GAME_DURATION_MINUTES
+                ) > available_end
+            ):
+                continue
+
             game_date = next_game_date(weekday)
-            player_one, player_two = sorted((user_id, other["id"]))
+
+            player_one, player_two = sorted(
+                (user_id, other["id"])
+            )
+
             game_time = overlap_start
 
-            # If this pair already has an old placeholder on this date, try
-            # to assign a court to it instead of creating a duplicate.
+            # Check whether this pair already has a matchup on this date.
             with db() as conn:
                 pair_existing = conn.execute("""
-                    SELECT * FROM matches
-                    WHERE player_one=? AND player_two=? AND game_date=?
-                    ORDER BY game_time LIMIT 1
-                """, (player_one, player_two, game_date.isoformat())).fetchone()
+                    SELECT *
+                    FROM matches
+                    WHERE player_one=?
+                      AND player_two=?
+                      AND game_date=?
+                    ORDER BY game_time
+                    LIMIT 1
+                """, (
+                    player_one,
+                    player_two,
+                    game_date.isoformat()
+                )).fetchone()
 
             if pair_existing:
-                if pair_existing["court_latitude"] is None or pair_existing["court_longitude"] is None:
+                if (
+                    pair_existing["court_latitude"] is None
+                    or pair_existing["court_longitude"] is None
+                ):
                     assign_court_to_existing_match(
                         pair_existing,
                         get_player_location_for_pair(player_one),
                         get_player_location_for_pair(player_two)
                     )
+
                 continue
 
-            # A player may have only one game on a given date.
+            # Preliminary check avoids unnecessary court API requests.
+            # This is repeated inside the final transaction before insertion.
             with db() as conn:
-                already = conn.execute("""
-                    SELECT 1 FROM matches
-                    WHERE game_date=?
-                      AND (player_one IN (?,?) OR player_two IN (?,?))
-                    LIMIT 1
-                """, (
+                already_booked = has_player_time_conflict(
+                    conn,
+                    [user_id, other["id"]],
                     game_date.isoformat(),
-                    user_id, other["id"], user_id, other["id"]
-                )).fetchone()
-            if already:
+                    game_time
+                )
+
+            if already_booked:
                 continue
 
-            # Crucial: find and validate a court BEFORE inserting a match.
+            # Find and validate a court BEFORE inserting a match.
             try:
                 courts = get_courts(
-                    mine_location["latitude"], mine_location["longitude"],
-                    other_location["latitude"], other_location["longitude"],
-                    mine_location["radius_miles"], other_location["radius_miles"]
+                    mine_location["latitude"],
+                    mine_location["longitude"],
+                    other_location["latitude"],
+                    other_location["longitude"],
+                    mine_location["radius_miles"],
+                    other_location["radius_miles"],
+                    game_date.isoformat(),
+                    game_time
                 )
+
             except Exception as error:
-                print(f"Court finder error for players {player_one}/{player_two}: {error}")
+                print(
+                    f"Court finder error for players "
+                    f"{player_one}/{player_two}: {error}"
+                )
                 continue
 
             if not courts:
                 print(
-                    f"No eligible court for players {player_one}/{player_two} "
+                    f"No eligible court for players "
+                    f"{player_one}/{player_two} "
                     f"on {game_date.isoformat()}; no matchup created."
                 )
                 continue
 
             court = courts[0]
-            created_at = datetime.now().isoformat(timespec="seconds")
+            created_at = datetime.now().isoformat(
+                timespec="seconds"
+            )
+
+            # Critical protection:
+            # Lock the SQLite database for writing, check both players
+            # again, and insert before releasing the lock.
             try:
                 with db() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+
+                    conflict = has_player_time_conflict(
+                        conn,
+                        [user_id, other["id"]],
+                        game_date.isoformat(),
+                        game_time
+                    )
+
+                    if conflict:
+                        print(
+                            f"Match skipped for players "
+                            f"{player_one}/{player_two}: "
+                            f"one player was booked by another request."
+                        )
+                        continue
+
                     conn.execute("""
                         INSERT INTO matches (
-                            player_one, player_two, game_date, game_time,
-                            location, created_at, status,
-                            court_latitude, court_longitude
+                            player_one,
+                            player_two,
+                            game_date,
+                            game_time,
+                            location,
+                            created_at,
+                            status,
+                            court_latitude,
+                            court_longitude
                         )
                         VALUES (?, ?, ?, ?, ?, ?, 'scheduled', ?, ?)
                     """, (
-                        player_one, player_two, game_date.isoformat(),
-                        game_time, court["name"], created_at,
-                        court["lat"], court["lon"]
+                        player_one,
+                        player_two,
+                        game_date.isoformat(),
+                        game_time,
+                        court["name"],
+                        created_at,
+                        court["lat"],
+                        court["lon"]
                     ))
+
             except sqlite3.IntegrityError:
                 continue
 
+            except sqlite3.Error as error:
+                print(f"Could not save matchup: {error}")
+                continue
+
             game_day = game_date.strftime("%A, %B %d")
+
             court_details = (
                 f"Court: {court['name']} "
                 f"({court['distance1']:.1f} miles from you; "
                 f"{court['distance2']:.1f} miles from your opponent)."
             )
+
             notify(
                 user_id,
-                f"New matchup scheduled against {other['username']} on "
-                f"{game_day} at {game_time}. {court_details}"
+                f"New matchup scheduled against {other['username']} "
+                f"on {game_day} at {game_time}. {court_details} "
+                f"Game duration: {GAME_DURATION_MINUTES} minutes."
             )
+
             notify(
                 other["id"],
-                f"New matchup scheduled against you on {game_day} at "
-                f"{game_time}. Court: {court['name']}."
+                f"New matchup scheduled against you on "
+                f"{game_day} at {game_time}. "
+                f"Court: {court['name']}. "
+                f"Game duration: {GAME_DURATION_MINUTES} minutes."
             )
+
             created += 1
 
     return created
-
-
-def get_player_location_for_pair(user_id):
-    with db() as conn:
-        return get_player_location(conn, user_id)
 
 
 # =========================================================
@@ -501,8 +806,17 @@ hr { border:0; border-top:1px solid var(--line); margin:18px 0; }
 
 def page(title, template, **kwargs):
     user = current_user()
-    content = render_template_string(template, user=user, **kwargs)
-    return render_template_string(BASE, title=title, user=user, content=content)
+    content = render_template_string(
+        template,
+        user=user,
+        **kwargs
+    )
+    return render_template_string(
+        BASE,
+        title=title,
+        user=user,
+        content=content
+    )
 
 
 HOME = """
@@ -519,6 +833,7 @@ HOME = """
 </div>
 """
 
+
 REGISTER = """
 <div class="card" style="max-width:460px;margin:auto">
 <h2>Create your player account</h2>
@@ -531,6 +846,7 @@ REGISTER = """
 </div>
 """
 
+
 LOGIN = """
 <div class="card" style="max-width:460px;margin:auto">
 <h2>Welcome back</h2>
@@ -542,6 +858,7 @@ LOGIN = """
 <p class="small">New here? <a href="{{ url_for('register') }}" style="color:var(--green)">Create an account</a></p>
 </div>
 """
+
 
 DASHBOARD = """
 <section class="hero">
@@ -561,7 +878,7 @@ DASHBOARD = """
     {% if m.court_latitude is not none and m.court_longitude is not none %}
      <a target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query={{ m.court_latitude }},{{ m.court_longitude }}" style="color:var(--green)">Get directions to court</a>
     {% endif %}
-    <p class="small">The court was selected within both players' travel radii.</p>
+    <p class="small">The court was selected within both players' travel radii. Games reserve one hour.</p>
    </div>
   {% endfor %}
  {% else %}<p>No confirmed games yet. Save your weekly availability to enter the matchmaking pool.</p>{% endif %}
@@ -584,6 +901,7 @@ DASHBOARD = """
  {% else %}<p>No new notifications.</p>{% endif %}
 </div>
 """
+
 
 AVAILABILITY = """
 <div class="card">
@@ -616,7 +934,10 @@ AVAILABILITY = """
 function getLocation() {
  const status = document.getElementById("locationStatus");
  status.textContent = "Requesting location permission...";
- if (!navigator.geolocation) { status.textContent = "Geolocation is not supported by this browser."; return; }
+ if (!navigator.geolocation) {
+  status.textContent = "Geolocation is not supported by this browser.";
+  return;
+ }
  navigator.geolocation.getCurrentPosition(function(position) {
   document.getElementById("latitude").value = position.coords.latitude;
   document.getElementById("longitude").value = position.coords.longitude;
@@ -641,6 +962,7 @@ function toggleDay(day) {
 def home():
     if current_user():
         return redirect(url_for("dashboard"))
+
     return page("Home", HOME)
 
 
@@ -648,23 +970,44 @@ def home():
 def register():
     if current_user():
         return redirect(url_for("dashboard"))
+
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
+
         if len(username) < 3 or len(username) > 24 or len(password) < 8:
-            flash("Use a username of 3–24 characters and a password of at least 8 characters.")
+            flash(
+                "Use a username of 3–24 characters and a password "
+                "of at least 8 characters."
+            )
+
         else:
             try:
                 with db() as conn:
                     cur = conn.execute(
-                        "INSERT INTO users(username,password_hash,created_at) VALUES(?,?,?)",
-                        (username, generate_password_hash(password), datetime.now().isoformat(timespec="seconds"))
+                        """
+                        INSERT INTO users(
+                            username,
+                            password_hash,
+                            created_at
+                        )
+                        VALUES(?,?,?)
+                        """,
+                        (
+                            username,
+                            generate_password_hash(password),
+                            datetime.now().isoformat(timespec="seconds")
+                        )
                     )
+
                     session["user_id"] = cur.lastrowid
                     session.permanent = True
+
                 return redirect(url_for("dashboard"))
+
             except sqlite3.IntegrityError:
                 flash("That username is already taken.")
+
     return page("Sign up", REGISTER)
 
 
@@ -673,13 +1016,23 @@ def login():
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
+
         with db() as conn:
-            found = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
-        if found and check_password_hash(found["password_hash"], password):
+            found = conn.execute(
+                "SELECT * FROM users WHERE username=?",
+                (username,)
+            ).fetchone()
+
+        if found and check_password_hash(
+            found["password_hash"],
+            password
+        ):
             session["user_id"] = found["id"]
             session.permanent = True
             return redirect(url_for("dashboard"))
+
         flash("Username or password was incorrect.")
+
     return page("Log in", LOGIN)
 
 
@@ -692,116 +1045,269 @@ def logout():
 @app.route("/dashboard")
 def dashboard():
     user = current_user()
+
     if not user:
         return redirect(url_for("login"))
 
     with db() as conn:
         base_query = """
             SELECT m.*,
-              CASE WHEN m.player_one=? THEN u2.username ELSE u1.username END AS opponent
+              CASE
+                WHEN m.player_one=? THEN u2.username
+                ELSE u1.username
+              END AS opponent
             FROM matches m
             JOIN users u1 ON u1.id=m.player_one
             JOIN users u2 ON u2.id=m.player_two
             WHERE (m.player_one=? OR m.player_two=?)
         """
-        matches = conn.execute(
-            base_query + " AND m.status='scheduled' AND m.court_latitude IS NOT NULL AND m.court_longitude IS NOT NULL ORDER BY m.game_date,m.game_time",
-            (user["id"], user["id"], user["id"])
-        ).fetchall()
-        pending = conn.execute(
-            base_query + " AND (m.status='pending_court' OR m.court_latitude IS NULL OR m.court_longitude IS NULL) ORDER BY m.game_date,m.game_time",
-            (user["id"], user["id"], user["id"])
-        ).fetchall()
-        schedule = conn.execute(
-            "SELECT * FROM weekly_availability WHERE user_id=? ORDER BY weekday", (user["id"],)
-        ).fetchall()
-        notifications = conn.execute(
-            "SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 15", (user["id"],)
-        ).fetchall()
-        conn.execute("UPDATE notifications SET is_read=1 WHERE user_id=?", (user["id"],))
 
-    return page("Dashboard", DASHBOARD, matches=matches, pending=pending, schedule=schedule, notifications=notifications, days=DAYS)
+        matches = conn.execute(
+            base_query
+            + """
+              AND m.status='scheduled'
+              AND m.court_latitude IS NOT NULL
+              AND m.court_longitude IS NOT NULL
+              ORDER BY m.game_date,m.game_time
+            """,
+            (user["id"], user["id"], user["id"])
+        ).fetchall()
+
+        pending = conn.execute(
+            base_query
+            + """
+              AND (
+                m.status='pending_court'
+                OR m.court_latitude IS NULL
+                OR m.court_longitude IS NULL
+              )
+              ORDER BY m.game_date,m.game_time
+            """,
+            (user["id"], user["id"], user["id"])
+        ).fetchall()
+
+        schedule = conn.execute(
+            """
+            SELECT *
+            FROM weekly_availability
+            WHERE user_id=?
+            ORDER BY weekday
+            """,
+            (user["id"],)
+        ).fetchall()
+
+        notifications = conn.execute(
+            """
+            SELECT *
+            FROM notifications
+            WHERE user_id=?
+            ORDER BY id DESC
+            LIMIT 15
+            """,
+            (user["id"],)
+        ).fetchall()
+
+        conn.execute(
+            "UPDATE notifications SET is_read=1 WHERE user_id=?",
+            (user["id"],)
+        )
+
+    return page(
+        "Dashboard",
+        DASHBOARD,
+        matches=matches,
+        pending=pending,
+        schedule=schedule,
+        notifications=notifications,
+        days=DAYS
+    )
 
 
 @app.route("/availability", methods=["GET", "POST"])
 def availability():
     user = current_user()
+
     if not user:
         return redirect(url_for("login"))
 
     existing = {}
+
     with db() as conn:
-        rows = conn.execute("SELECT * FROM weekly_availability WHERE user_id=?", (user["id"],)).fetchall()
+        rows = conn.execute(
+            "SELECT * FROM weekly_availability WHERE user_id=?",
+            (user["id"],)
+        ).fetchall()
+
         for row in rows:
             existing[DAYS[row["weekday"]]] = row
-        saved_location = get_player_location(conn, user["id"])
 
-    radius = saved_location["radius_miles"] if saved_location else 5
+        saved_location = get_player_location(
+            conn,
+            user["id"]
+        )
+
+    radius = (
+        saved_location["radius_miles"]
+        if saved_location
+        else 5
+    )
 
     if request.method == "POST":
-        try:
-            latitude_input = request.form.get("latitude", "").strip()
-            longitude_input = request.form.get("longitude", "").strip()
-            if latitude_input and longitude_input:
-                lat, lon = float(latitude_input), float(longitude_input)
-            elif saved_location:
-                lat, lon = float(saved_location["latitude"]), float(saved_location["longitude"])
-            else:
-                raise ValueError("Please click 'Use my current location' before saving.")
 
-            radius = float(request.form.get("radius", "5"))
+        try:
+            latitude_input = request.form.get(
+                "latitude", ""
+            ).strip()
+
+            longitude_input = request.form.get(
+                "longitude", ""
+            ).strip()
+
+            if latitude_input and longitude_input:
+                lat = float(latitude_input)
+                lon = float(longitude_input)
+
+            elif saved_location:
+                lat = float(saved_location["latitude"])
+                lon = float(saved_location["longitude"])
+
+            else:
+                raise ValueError(
+                    "Please click 'Use my current location' before saving."
+                )
+
+            radius = float(
+                request.form.get("radius", "5")
+            )
+
             if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                 raise ValueError("Invalid coordinates.")
+
             if radius not in (2, 5, 10, 15, 25):
                 raise ValueError("Invalid travel radius.")
 
             new_schedule = []
+
             for weekday in range(7):
                 if request.form.get(f"day_{weekday}") == "on":
-                    start = request.form.get(f"start_{weekday}", "").strip()
-                    end = request.form.get(f"end_{weekday}", "").strip()
+
+                    start = request.form.get(
+                        f"start_{weekday}", ""
+                    ).strip()
+
+                    end = request.form.get(
+                        f"end_{weekday}", ""
+                    ).strip()
+
                     if not start or not end:
-                        raise ValueError(f"Please enter both times for {DAYS[weekday]}.")
+                        raise ValueError(
+                            f"Please enter both times for {DAYS[weekday]}."
+                        )
+
                     start_time = time.fromisoformat(start)
                     end_time = time.fromisoformat(end)
+
                     if start_time >= end_time:
-                        raise ValueError(f"Your {DAYS[weekday]} time window is invalid.")
-                    new_schedule.append((weekday, start, end))
+                        raise ValueError(
+                            f"Your {DAYS[weekday]} time window is invalid."
+                        )
+
+                    new_schedule.append(
+                        (weekday, start, end)
+                    )
+
             if not new_schedule:
-                raise ValueError("Please select at least one available day.")
+                raise ValueError(
+                    "Please select at least one available day."
+                )
+
         except (ValueError, TypeError) as error:
-            flash(str(error) or "Please check your location and availability.")
+            flash(
+                str(error)
+                or "Please check your location and availability."
+            )
             return redirect(url_for("availability"))
 
         with db() as conn:
             conn.execute("""
-                INSERT INTO player_locations(user_id,latitude,longitude,radius_miles,updated_at)
+                INSERT INTO player_locations(
+                    user_id,
+                    latitude,
+                    longitude,
+                    radius_miles,
+                    updated_at
+                )
                 VALUES(?,?,?,?,?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     latitude=excluded.latitude,
                     longitude=excluded.longitude,
                     radius_miles=excluded.radius_miles,
                     updated_at=excluded.updated_at
-            """, (user["id"], lat, lon, radius, datetime.now().isoformat(timespec="seconds")))
-            conn.execute("DELETE FROM weekly_availability WHERE user_id=?", (user["id"],))
+            """, (
+                user["id"],
+                lat,
+                lon,
+                radius,
+                datetime.now().isoformat(timespec="seconds")
+            ))
+
+            conn.execute(
+                "DELETE FROM weekly_availability WHERE user_id=?",
+                (user["id"],)
+            )
+
             conn.executemany(
-                "INSERT INTO weekly_availability(user_id,weekday,start_time,end_time) VALUES(?,?,?,?)",
-                [(user["id"], weekday, start, end) for weekday, start, end in new_schedule]
+                """
+                INSERT INTO weekly_availability(
+                    user_id,
+                    weekday,
+                    start_time,
+                    end_time
+                )
+                VALUES(?,?,?,?)
+                """,
+                [
+                    (user["id"], weekday, start, end)
+                    for weekday, start, end in new_schedule
+                ]
             )
 
         flash("Your location and weekly availability have been saved.")
+
         try:
             count = find_matches_for_user(user["id"])
+
             if count:
-                flash(f"We found and scheduled {count} new matchup(s), each with an assigned court!")
+                flash(
+                    f"We found and scheduled {count} new matchup(s), "
+                    f"each with an assigned court!"
+                )
             else:
-                flash("No new confirmed matchups yet. A game is only scheduled when we find a public basketball court within both players' travel radii.")
+                flash(
+                    "No new confirmed matchups yet. A game is only "
+                    "scheduled when we find a public basketball court "
+                    "within both players' travel radii and neither "
+                    "player has an overlapping game."
+                )
+
         except Exception as error:
             print("Matching error:", error)
-            flash("Your schedule was saved, but matchmaking encountered an error. Check the PythonAnywhere error log.")
+
+            flash(
+                "Your schedule was saved, but matchmaking encountered "
+                "an error. Check the PythonAnywhere error log."
+            )
+
         return redirect(url_for("dashboard"))
 
-    return page("Availability", AVAILABILITY, days=DAYS, existing=existing, radius=radius, has_location=bool(saved_location))
+    return page(
+        "Availability",
+        AVAILABILITY,
+        days=DAYS,
+        existing=existing,
+        radius=radius,
+        has_location=bool(saved_location)
+    )
 
 
 # =========================================================
@@ -811,4 +1317,10 @@ def availability():
 init_db()
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=False, use_reloader=False)
+    app.run(
+        host="127.0.0.1",
+        port=5000,
+        debug=False,
+        use_reloader=False
+    )
+
